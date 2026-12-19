@@ -4088,6 +4088,7 @@ class EmulatorBridge:
         self.adb_device(["shell", "chmod", mode, remote])
 
     def _wait_pid(self, seconds: int = 30) -> int:
+        self.notify({"type": "status", "text": "等待日服 FGO 启动…"})
         deadline = time.time() + seconds
         while time.time() < deadline and not self.detached_event.is_set():
             value = self.adb_device(["shell", "pidof", PACKAGE], check=False).strip()
@@ -4099,11 +4100,65 @@ class EmulatorBridge:
             self.detached_event.wait(1)
         raise BridgeError("FGO 尚未运行。请先在模拟器中启动日服游戏。")
 
+    def _wait_ldplayer_unity(self, pid: int, lib_dir: str) -> None:
+        # On LDPlayer 14 the process appears before the ARM runtime can see
+        # Unity. Wait for the game's own library mapping before loading Gadget.
+        self.notify({"type": "status", "text": "等待 FGO 加载 Unity 运行库…"})
+        library = shlex.quote(f"{lib_dir}/libil2cpp.so")
+        deadline = time.monotonic() + 120
+        while not self.detached_event.is_set():
+            result = self.adb_device(
+                ["shell", f"grep -Fq {library} /proc/{pid}/maps; echo $?"],
+                timeout=5,
+            )
+            if result == "0":
+                return
+            if result != "1":
+                raise BridgeError("无法确认 FGO 运行状态，请在游戏启动后重新连接。")
+            if time.monotonic() >= deadline:
+                raise BridgeError("等待 Unity 运行库超时，请在游戏标题画面点“重新连接”。")
+            self.detached_event.wait(1)
+        raise BridgeError("监听已停止。")
+
+    def _ensure_ldplayer_server(self, remote_server: str) -> None:
+        # Android 14 keeps the ADB shell open for "pidof ... || nohup ... &".
+        # Background only the server, not the whole conditional list.
+        name = Path(remote_server).name
+        path = shlex.quote(remote_server)
+        try:
+            self.adb_device(
+                [
+                    "shell",
+                    f"if ! pidof {shlex.quote(name)} >/dev/null 2>&1; then "
+                    f"nohup {path} -l 127.0.0.1:{SERVER_PORT} "
+                    f"</dev/null >{path}.log 2>&1 & fi",
+                ],
+                timeout=8,
+            )
+            time.sleep(1)
+            pids = self.adb_device(["shell", "pidof", name], timeout=5, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise BridgeError("雷电监听服务启动超时，请点“重新连接”。") from exc
+        if not pids or not all(pid.isdecimal() for pid in pids.split()):
+            raise BridgeError("雷电监听服务未能启动，请点“重新连接”。")
+
     def prepare(self) -> int:
         self.connect_adb()
         if self.bluestacks:
             pid = self._wait_pid()
             self._prepare_bluestacks()
+            return pid
+
+        code_path = self.adb_device(["shell", "pm", "path", PACKAGE], check=False)
+        base_line = next((x for x in code_path.splitlines() if x.startswith("package:") and x.endswith("base.apk")), "")
+        if not base_line:
+            raise BridgeError("雷电模拟器中未找到 com.aniplex.fategrandorder。")
+
+        # On reconnect the in-game listener can outlive the control server.
+        # Reuse it without overwriting a library already mapped by the game.
+        pid = self._wait_pid()
+        self.adb_device(["forward", f"tcp:{GADGET_PORT}", f"tcp:{GADGET_PORT}"])
+        if self._gadget_available():
             return pid
 
         runtime = resource_path("runtime")
@@ -4140,25 +4195,11 @@ class EmulatorBridge:
 
         # Start the x86_64 control server used only to invoke Houdini's
         # NativeBridgeLoadLibraryExt. It does not hook IL2CPP itself.
-        self.adb_device(
-            [
-                "shell",
-                "pidof .fgo-story-bridge >/dev/null 2>&1 || "
-                "nohup /data/local/tmp/.fgo-story-bridge -l 127.0.0.1:27042 "
-                ">/data/local/tmp/.fgo-story-bridge.log 2>&1 &",
-            ],
-            check=False,
-        )
-        time.sleep(1)
+        self._ensure_ldplayer_server(remote_server)
         self.adb_device(["forward", f"tcp:{SERVER_PORT}", f"tcp:{SERVER_PORT}"])
-        self.adb_device(["forward", f"tcp:{GADGET_PORT}", f"tcp:{GADGET_PORT}"])
 
         # Place Gadget in the package's active arm64 native library directory.
         # Houdini v3 rejects arbitrary /data/local/tmp library paths.
-        code_path = self.adb_device(["shell", "pm", "path", PACKAGE], check=False)
-        base_line = next((x for x in code_path.splitlines() if x.startswith("package:") and x.endswith("base.apk")), "")
-        if not base_line:
-            raise BridgeError("雷电模拟器中未找到 com.aniplex.fategrandorder。")
         app_dir = str(Path(base_line.removeprefix("package:")).parent).replace("\\", "/")
         lib_dir = f"{app_dir}/lib/arm64"
         installed_gadget = f"{lib_dir}/libfgo-story-listener.so"
@@ -4175,7 +4216,7 @@ class EmulatorBridge:
             ],
             timeout=90,
         )
-        pid = self._wait_pid()
+        self._wait_ldplayer_unity(pid, lib_dir)
         self._load_gadget(pid, installed_gadget)
         return pid
 
@@ -4223,8 +4264,6 @@ class EmulatorBridge:
         return available
 
     def _load_gadget(self, pid: int, library_path: str) -> None:
-        if self._gadget_available():
-            return
         self.notify({"type": "status", "text": "正在载入 arm64 IL2CPP Hook…"})
         manager = frida.get_device_manager()
         device = manager.add_remote_device(f"127.0.0.1:{SERVER_PORT}")
