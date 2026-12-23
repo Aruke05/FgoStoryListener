@@ -59,3 +59,23 @@ class FragmentPlaybackTests(unittest.TestCase):
         self.ui._show_fragment_fallback()
         self.ui.overlay.show_line.assert_called_once_with("第一幕", "店主", "台詞。", "")
         self.ui.translator.enqueue_current.assert_called_once_with(self.ui.current_row_id)
+
+    def test_rendered_narration_replaces_previous_page_even_if_only_suffix_was_preloaded(self):
+        suffix = "は、本当に、できるのだろうか。"
+        ids, _ = self.store.add_preloaded([dict(speaker="", text=suffix)], "第一幕", self.now)
+        self.store.save_translations([dict(id=ids[0], zh="只有后半句")], "cached")
+        self.fragment("前の台詞。", 0)
+        page = dict(type="dialogue", quest="第一幕", speaker="", text="自分" + suffix,
+                    source="CurrentMessageSnapshot+RenderedText", captured_at_ms=self.start + 350)
+        Application._handle_event(self.ui, page)
+        self.ui._show_fragment_fallback()
+        self.ui.overlay.show_line.assert_called_once_with("第一幕", "", page["text"], "")
+        self.ui.translator.enqueue_current.assert_called_once_with(self.ui.current_row_id)
+        self.assertEqual(self.store.rows()[-1][3:5], ("", page["text"]))
+
+    def test_rendered_narration_does_not_cover_open_choices(self):
+        self.ui._open_choice_dialog = "menu"
+        Application._handle_event(self.ui, dict(type="dialogue", quest="第一幕", speaker="",
+            text="前のページ。", source="CurrentMessageSnapshot+RenderedText"))
+        self.ui.overlay.show_line.assert_not_called()
+        self.assertEqual(self.store.rows(), [])

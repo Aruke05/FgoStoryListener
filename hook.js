@@ -33,6 +33,36 @@ function report(kind, extra) {
   send(Object.assign({ type: kind }, extra || {}));
 }
 
+// Unquoted LOG labels do not mark page breaks. The rendered page supplies
+// the boundary; the LOG must agree verbatim, including any resolved [&a:b].
+function confirmedNarration(labels, rendered) {
+  const target = rendered.replace(/[\r\n]/g, '');
+  if (!target.trim()) return '';
+  let joined = '';
+  for (let i = labels.length - 1; i >= 0; --i) {
+    joined = labels[i].text.replace(/[\r\n]/g, '') + joined;
+    if (joined.length < target.length) continue;
+    if (joined !== target) return '';
+    // Never accept just the suffix after a separate same-line label.
+    if (i && Math.abs(labels[i - 1].y - labels[i].y) <= 1) return '';
+    let body = labels[i].text;
+    for (let j = i + 1; j < labels.length; ++j) {
+      if (Math.abs(labels[j - 1].y - labels[j].y) > 1) body += '\n';
+      body += labels[j].text;
+    }
+    return body;
+  }
+  return '';
+}
+
+// Comparison only: don't re-publish an ordinary AddText page just because
+// the LOG contains line breaks instead of the game's formatting commands.
+function sameDisplayedPage(raw, rendered) {
+  const visible = raw.replace(/\[#([^:\[\]]+)(?::[^\[\]]*)?\]/g, '$1')
+    .replace(/\[(?:r|n|br|line\s+\d+|-|\/?[bius]|[0-9a-f]{6,8})\]/gi, '');
+  return visible.replace(/[\r\n]/g, '').trim() === rendered.replace(/[\r\n]/g, '').trim();
+}
+
 function fail(where, error) {
   report('diagnostic', {
     level: 'error',
@@ -457,7 +487,7 @@ function install() {
       return cleanForTransport(value).replace(/\[[0-9A-Fa-f]{6,8}\]/g, '');
     }
 
-    function snapshotBacklog() {
+    function snapshotBacklog(narrationAttempts = 0) {
       try {
         // Timer callbacks can run outside the thread used during install.
         // Attaching is idempotent and makes managed object access reliable.
@@ -480,6 +510,8 @@ function install() {
         const mainTextOffset = fieldOffset(labelClass, 'mainText');
         const mainPositionOffset = fieldOffset(labelClass, 'mainPosition');
         const entries = [];
+        let narrationManager = null;
+        const unquoted = [];
 
         for (let m = 0; m < managerCount; m++) {
           const manager = objects.add(0x20 + m * Process.pointerSize).readPointer();
@@ -521,6 +553,7 @@ function install() {
             }
 
             if (text.trim().toLowerCase() === 'select') {
+              unquoted.length = 0;
               pendingSelect = true;
               pendingSpeaker = '';
               continue;
@@ -534,11 +567,20 @@ function install() {
               continue;
             }
             if (text === '「') {
+              unquoted.length = 0;
               active = { speaker: pendingSpeaker, parts: [], lastY: null };
               pendingSpeaker = '';
               continue;
             }
-            if (text !== '」') pendingSpeaker = text.trim();
+            if (text === '」') {
+              unquoted.length = 0;
+            } else {
+              pendingSpeaker = text.trim();
+              if (narrationAttempts) unquoted.push({ text: text, y: y });
+            }
+          }
+          if (unquoted.length && !active && !pendingSelect) {
+            narrationManager = manager;
           }
           break;
         }
@@ -553,6 +595,16 @@ function install() {
             quest: questContext(),
           });
         }
+        // An unquoted page can advance while the quoted LOG signature stays
+        // unchanged. Check it independently, without reloading the scenario.
+        if (narrationManager && !state.choicesByDialog.size) {
+          const settled = recoverNarration(narrationManager, unquoted);
+          if (!settled && narrationAttempts > 1) {
+            // AddLog may precede the last typewriter chunk. A newer AddLog
+            // cancels this bounded retry; never retain a manager across ticks.
+            scheduleBacklogSnapshot(400, narrationAttempts - 1);
+          }
+        }
         return entries.length;
       } catch (error) {
         report('diagnostic', {
@@ -564,11 +616,11 @@ function install() {
       }
     }
 
-    function scheduleBacklogSnapshot(delay) {
+    function scheduleBacklogSnapshot(delay, narrationAttempts = 3) {
       if (state.backlogTimer !== null) clearTimeout(state.backlogTimer);
       state.backlogTimer = setTimeout(function () {
         state.backlogTimer = null;
-        snapshotBacklog();
+        snapshotBacklog(narrationAttempts);
       }, delay || 280);
     }
 
@@ -653,14 +705,57 @@ function install() {
       return method;
     }
 
+    function readRenderedPage(scriptManager) {
+      const commonClass = findClass(image, '', 'ScriptMessageCommonManager');
+      const labelClass = findClass(image, '', 'ScriptMessageLabel');
+      const managerOffset = fieldOffset(scriptManagerClass, 'messageManager');
+      const messageManager = scriptManager.add(managerOffset).readPointer();
+      if (messageManager.isNull()) return null;
+      const list = messageManager.add(fieldOffset(commonClass, 'dispLabelList')).readPointer();
+      if (list.isNull()) return null;
+      const size = list.add(0x18).readU32();
+      const items = list.add(0x10).readPointer();
+      if (!size || items.isNull() || size > 512) return null;
+      const mainTextOffset = fieldOffset(labelClass, 'mainText');
+      let text = '';
+      for (let j = 0; j < size; j++) {
+        const label = items.add(0x20 + j * Process.pointerSize).readPointer();
+        if (label.isNull()) continue;
+        text += readManagedString(label.add(mainTextOffset).readPointer());
+      }
+      if (!text.trim()) return null;
+      const nameOffset = fieldOffset(commonClass, 'talkNameOnly');
+      const speaker = readManagedString(messageManager.add(nameOffset).readPointer());
+      return { manager: messageManager, speaker: speaker, text: text };
+    }
+
+    function publishRenderedPage(page) {
+      // A blank name on the actual page supersedes the previous speaker.
+      state.speakerByManager.set(managerKey(page.manager), page.speaker);
+      state.globalSpeaker = page.speaker;
+      emitDialogue(page.manager, page.text, 'CurrentMessageSnapshot');
+    }
+
+    function recoverNarration(scriptManager, unquoted) {
+      const page = readRenderedPage(scriptManager);
+      if (!page) return false;
+      if (page.speaker) return true;
+      const key = managerKey(page.manager);
+      if (state.pendingChunks.has(key)) return false;
+      const text = confirmedNarration(unquoted, page.text);
+      if (!text) return false;
+      const previous = state.lastTextByManager.get(key);
+      if (previous && sameDisplayedPage(previous.text, text)) return true;
+      page.text = text;
+      publishRenderedPage(page);
+      return true;
+    }
+
     function snapshotCurrentDialogue() {
       try {
         const coreImage = imagesByName.get('UnityEngine.CoreModule.dll');
         if (!coreImage) return false;
         const managerClass = scriptManagerClass;
-        const commonClass = findClass(image, '', 'ScriptMessageCommonManager');
-        const labelClass = findClass(image, '', 'ScriptMessageLabel');
-        const resourcesClass = findClass(coreImage, 'UnityEngine', 'Resources');
         const findAll = findMethodIn(
           coreImage, 'UnityEngine', 'Resources', 'FindObjectsOfTypeAll', 1
         );
@@ -673,14 +768,10 @@ function install() {
         const length = objects.add(0x18).readU32();
         if (!length) return false;
 
-        const managerOffset = fieldOffset(managerClass, 'messageManager');
         const selectDialogOffset = fieldOffset(managerClass, 'selectDialog');
         const menuMessageListOffset = fieldOffset(managerClass, 'menuMessageList');
         const selectDialogClass = findClass(image, '', 'ScriptSelectDialog');
         const selectIsOpenOffset = fieldOffset(selectDialogClass, 'isOpen');
-        const nameOffset = fieldOffset(commonClass, 'talkNameOnly');
-        const labelsOffset = fieldOffset(commonClass, 'dispLabelList');
-        const mainTextOffset = fieldOffset(labelClass, 'mainText');
         let captured = false;
         for (let i = 0; i < length; i++) {
           const scriptManager = objects.add(0x20 + i * Process.pointerSize).readPointer();
@@ -695,26 +786,9 @@ function install() {
             }
           }
 
-          const messageManager = scriptManager.add(managerOffset).readPointer();
-          if (messageManager.isNull()) continue;
-          const list = messageManager.add(labelsOffset).readPointer();
-          if (list.isNull()) continue;
-          const size = list.add(0x18).readU32();
-          const items = list.add(0x10).readPointer();
-          if (!size || items.isNull() || size > 512) continue;
-          let text = '';
-          for (let j = 0; j < size; j++) {
-            const label = items.add(0x20 + j * Process.pointerSize).readPointer();
-            if (label.isNull()) continue;
-            text += readManagedString(label.add(mainTextOffset).readPointer());
-          }
-          if (!text.trim()) continue;
-          const speaker = readManagedString(messageManager.add(nameOffset).readPointer());
-          if (speaker) {
-            state.speakerByManager.set(managerKey(messageManager), speaker);
-            state.globalSpeaker = speaker;
-          }
-          emitDialogue(messageManager, text, 'CurrentMessageSnapshot');
+          const page = readRenderedPage(scriptManager);
+          if (!page) continue;
+          publishRenderedPage(page);
           captured = true;
         }
         return captured;
